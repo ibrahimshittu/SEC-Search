@@ -32,13 +32,20 @@ def create_collection(client: QdrantClient, collection_name: str | None = None) 
         collection_name=name,
         vectors_config={
             DENSE_VECTOR_NAME: models.VectorParams(
-                size=DENSE_VECTOR_SIZE,
+                size=client.get_embedding_size(settings.dense_model),
                 distance=models.Distance.COSINE,
+                on_disk=True,
             )
         },
-        sparse_vectors_config={
-            SPARSE_VECTOR_NAME: models.SparseVectorParams()
-        },
+        sparse_vectors_config={SPARSE_VECTOR_NAME: models.SparseVectorParams()},
+        # Quantization reduces memory usage significantly
+        quantization_config=models.ScalarQuantization(
+            scalar=models.ScalarQuantizationConfig(
+                type=models.ScalarType.INT8,
+                quantile=0.99,
+                always_ram=True,
+            )
+        ),
     )
 
     # Create payload indexes for efficient filtering and sorting

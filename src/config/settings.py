@@ -48,20 +48,46 @@ class Settings(BaseSettings):
     # Target Companies (tickers)
     target_companies: list[str] = [
         # FAANG + Competitors
-        "AAPL", "AMZN", "META", "NFLX", "GOOGL",
-        "WMT", "SHOP", "SNAP", "PINS", "DIS", "WBD", "MSFT", "BIDU",
+        "AAPL",
+        "AMZN",
+        "META",
+        "NFLX",
+        "GOOGL",
+        "WMT",
+        "SHOP",
+        "SNAP",
+        "PINS",
+        "DIS",
+        "WBD",
+        "MSFT",
+        "BIDU",
         # Additional Tech
-        "CRM", "NVDA", "AMD", "INTC",
-        "SNOW", "MDB",
-        "BB", "CRWD", "PANW",
+        "CRM",
+        "NVDA",
+        "AMD",
+        "INTC",
+        "SNOW",
+        "MDB",
+        "BB",
+        "CRWD",
+        "PANW",
         # Medical Devices
-        "SIBN", "MDT", "SYK", "NUVA",
+        "SIBN",
+        "MDT",
+        "SYK",
+        "NUVA",
         # Consumer/Retail
-        "RL", "PVH", "TPR", "CPRI",
+        "RL",
+        "PVH",
+        "TPR",
+        "CPRI",
         # Food & Beverage
-        "IVFH", "USFD", "SYY",
+        "IVFH",
+        "USFD",
+        "SYY",
         # Digital Media/Holdings
-        "ONFO", "DMS",
+        "ONFO",
+        "DMS",
     ]
 
 

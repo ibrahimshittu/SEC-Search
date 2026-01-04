@@ -1,5 +1,6 @@
 """SEC 8-K filing parser for extracting text content and metadata."""
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -58,31 +59,45 @@ class FilingParser:
             ParsedFiling object or None if parsing fails
         """
         try:
-            # Find the main document file
+            # Handle directory vs file
             if filing_path.is_dir():
-                # Look for primary document in directory
-                doc_files = list(filing_path.glob("*.htm")) + list(filing_path.glob("*.html"))
-                if not doc_files:
-                    doc_files = list(filing_path.glob("*.txt"))
-                if not doc_files:
-                    logger.warning(f"No document files found in {filing_path}")
-                    return None
-                main_doc = doc_files[0]
+                filing_dir = filing_path
             else:
-                main_doc = filing_path
+                filing_dir = filing_path.parent
+
+            # Try to load metadata.json first (Datamule format)
+            metadata = self._load_metadata_json(filing_dir)
+
+            # Find the main document file for text content
+            doc_files = list(filing_dir.glob("*.htm")) + list(filing_dir.glob("*.html"))
+            if not doc_files:
+                doc_files = list(filing_dir.glob("*.txt"))
+            if not doc_files:
+                logger.warning(f"No document files found in {filing_dir}")
+                return None
+
+            # Get the primary 8-K document (prefer files matching the ticker)
+            main_doc = self._find_primary_document(doc_files, metadata)
 
             # Read the document content
             content = main_doc.read_text(encoding="utf-8", errors="ignore")
 
-            # Extract metadata
-            cik = self._extract_cik(content, filing_path)
-            company_name = self._extract_company_name(content)
-            filing_date = self._extract_filing_date(content, filing_path)
-            accession_number = self._extract_accession_number(content, filing_path)
-            item_types = self._extract_item_types(content)
+            # Extract metadata (prefer metadata.json, fall back to content parsing)
+            if metadata:
+                cik = metadata.get("filer", {}).get("company-data", {}).get("cik", "").lstrip("0").zfill(10)
+                company_name = metadata.get("filer", {}).get("company-data", {}).get("conformed-name", "Unknown Company")
+                filing_date = self._parse_date_string(metadata.get("filing-date", ""))
+                accession_number = metadata.get("accession-number", "")
+                item_types = metadata.get("items", [])
+            else:
+                cik = self._extract_cik(content, filing_path)
+                company_name = self._extract_company_name(content)
+                filing_date = self._extract_filing_date(content, filing_path)
+                accession_number = self._extract_accession_number(content, filing_path)
+                item_types = self._extract_item_types(content)
 
-            # Extract text content
-            text_content = self._extract_text_content(content)
+            # Extract text content from all relevant documents
+            text_content = self._extract_all_text_content(filing_dir, metadata)
 
             # Build document URL
             document_url = self._build_document_url(cik, accession_number)
@@ -101,6 +116,77 @@ class FilingParser:
         except Exception as e:
             logger.error(f"Error parsing filing {filing_path}: {e}")
             return None
+
+    def _load_metadata_json(self, filing_dir: Path) -> dict | None:
+        """Load metadata.json if present in filing directory."""
+        metadata_path = filing_dir / "metadata.json"
+        if metadata_path.exists():
+            try:
+                with open(metadata_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.warning(f"Failed to load metadata.json: {e}")
+        return None
+
+    def _parse_date_string(self, date_str: str) -> date:
+        """Parse date string in YYYYMMDD format."""
+        if not date_str or len(date_str) != 8:
+            return date.today()
+        try:
+            return datetime.strptime(date_str, "%Y%m%d").date()
+        except ValueError:
+            return date.today()
+
+    def _find_primary_document(self, doc_files: list[Path], metadata: dict | None) -> Path:
+        """Find the primary 8-K document from the list of files."""
+        if metadata and "documents" in metadata:
+            # Look for the main 8-K document in metadata
+            for doc in metadata["documents"]:
+                if doc.get("type") == "8-K":
+                    filename = doc.get("filename", "")
+                    for doc_file in doc_files:
+                        if doc_file.name == filename:
+                            return doc_file
+
+        # Fall back to first .htm file that's not an exhibit
+        for doc_file in doc_files:
+            name_lower = doc_file.name.lower()
+            if not name_lower.startswith(("ex", "r1", "financial", "metalinks")):
+                return doc_file
+
+        return doc_files[0]
+
+    def _extract_all_text_content(self, filing_dir: Path, metadata: dict | None) -> str:
+        """Extract text from the main 8-K and any exhibits."""
+        all_text = []
+
+        if metadata and "documents" in metadata:
+            # Extract from 8-K and EX-99 documents (press releases, etc.)
+            for doc in metadata["documents"]:
+                doc_type = doc.get("type", "")
+                if doc_type in ("8-K", "EX-99.1", "EX-99.2", "EX-99.3"):
+                    filename = doc.get("filename", "")
+                    doc_path = filing_dir / filename
+                    if doc_path.exists():
+                        try:
+                            content = doc_path.read_text(encoding="utf-8", errors="ignore")
+                            text = self._extract_text_content(content)
+                            if text:
+                                all_text.append(text)
+                        except Exception as e:
+                            logger.warning(f"Failed to read {doc_path}: {e}")
+        else:
+            # Fall back to reading all htm files
+            for doc_file in filing_dir.glob("*.htm"):
+                try:
+                    content = doc_file.read_text(encoding="utf-8", errors="ignore")
+                    text = self._extract_text_content(content)
+                    if text:
+                        all_text.append(text)
+                except Exception:
+                    pass
+
+        return "\n\n".join(all_text)
 
     def _extract_cik(self, content: str, filing_path: Path) -> str:
         """Extract CIK from content or path."""
