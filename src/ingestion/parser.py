@@ -3,13 +3,54 @@
 import json
 import logging
 import re
+import warnings
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+
+# Suppress XML parsed as HTML warning
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 logger = logging.getLogger(__name__)
+
+# Mapping from item descriptions to item numbers
+ITEM_DESCRIPTION_TO_NUMBER = {
+    "entry into a material definitive agreement": "1.01",
+    "termination of a material definitive agreement": "1.02",
+    "bankruptcy or receivership": "1.03",
+    "mine safety": "1.04",
+    "completion of acquisition or disposition of assets": "2.01",
+    "results of operations and financial condition": "2.02",
+    "creation of a direct financial obligation": "2.03",
+    "triggering events that accelerate": "2.04",
+    "cost associated with exit": "2.05",
+    "costs associated with exit or disposal activities": "2.05",
+    "material impairments": "2.06",
+    "notice of delisting": "3.01",
+    "unregistered sales of equity securities": "3.02",
+    "material modification to rights": "3.03",
+    "changes in registrant's certifying accountant": "4.01",
+    "non-reliance on previously issued financial statements": "4.02",
+    "changes in control of registrant": "5.01",
+    "departure of directors or certain officers": "5.02",
+    "election of directors": "5.02",
+    "amendments to articles of incorporation or bylaws": "5.03",
+    "temporary suspension of trading": "5.04",
+    "amendment to registrant's code of ethics": "5.05",
+    "change in shell company status": "5.06",
+    "submission of matters to a vote": "5.07",
+    "shareholder director nominations": "5.08",
+    "abs informational and computational material": "6.01",
+    "change of servicer or trustee": "6.02",
+    "change in credit enhancement": "6.03",
+    "failure to make a required distribution": "6.04",
+    "securities act updating disclosure": "6.05",
+    "regulation fd disclosure": "7.01",
+    "other events": "8.01",
+    "financial statements and exhibits": "9.01",
+}
 
 
 @dataclass
@@ -88,7 +129,7 @@ class FilingParser:
                 company_name = metadata.get("filer", {}).get("company-data", {}).get("conformed-name", "Unknown Company")
                 filing_date = self._parse_date_string(metadata.get("filing-date", ""))
                 accession_number = metadata.get("accession-number", "")
-                item_types = metadata.get("items", [])
+                item_types = self._extract_items_from_metadata(metadata, content)
             else:
                 cik = self._extract_cik(content, filing_path)
                 company_name = self._extract_company_name(content)
@@ -96,11 +137,14 @@ class FilingParser:
                 accession_number = self._extract_accession_number(content, filing_path)
                 item_types = self._extract_item_types(content)
 
-            # Extract text content from all relevant documents
+            # Extract text content from main 8-K document only
             text_content = self._extract_all_text_content(filing_dir, metadata)
 
+            # Get the main document filename for URL
+            main_filename = self._get_main_filename(metadata, main_doc)
+
             # Build document URL
-            document_url = self._build_document_url(cik, accession_number)
+            document_url = self._build_document_url(cik, accession_number, main_filename)
 
             return ParsedFiling(
                 cik=cik,
@@ -137,6 +181,30 @@ class FilingParser:
         except ValueError:
             return date.today()
 
+    def _extract_items_from_metadata(self, metadata: dict, content: str) -> list[str]:
+        """Extract item types from metadata, handling both formats."""
+        # Try "items" field first (numeric codes like ["2.02", "9.01"])
+        items = metadata.get("items", [])
+        if items:
+            return items
+
+        # Try "item-information" field (text descriptions)
+        item_info = metadata.get("item-information", [])
+        if item_info:
+            extracted = []
+            for desc in item_info:
+                desc_lower = desc.lower().strip()
+                for key, value in ITEM_DESCRIPTION_TO_NUMBER.items():
+                    if key in desc_lower:
+                        if value not in extracted:
+                            extracted.append(value)
+                        break
+            if extracted:
+                return sorted(extracted)
+
+        # Fall back to extracting from document content
+        return self._extract_item_types(content)
+
     def _find_primary_document(self, doc_files: list[Path], metadata: dict | None) -> Path:
         """Find the primary 8-K document from the list of files."""
         if metadata and "documents" in metadata:
@@ -156,15 +224,23 @@ class FilingParser:
 
         return doc_files[0]
 
+    def _get_main_filename(self, metadata: dict | None, main_doc: Path) -> str:
+        """Get the main 8-K document filename."""
+        if metadata and "documents" in metadata:
+            for doc in metadata["documents"]:
+                if doc.get("type") == "8-K":
+                    return doc.get("filename", main_doc.name)
+        return main_doc.name
+
     def _extract_all_text_content(self, filing_dir: Path, metadata: dict | None) -> str:
-        """Extract text from the main 8-K and any exhibits."""
+        """Extract text from the main 8-K document only (no exhibits)."""
         all_text = []
 
         if metadata and "documents" in metadata:
-            # Extract from 8-K and EX-99 documents (press releases, etc.)
+            # Extract from 8-K document only (no exhibits)
             for doc in metadata["documents"]:
                 doc_type = doc.get("type", "")
-                if doc_type in ("8-K", "EX-99.1", "EX-99.2", "EX-99.3"):
+                if doc_type == "8-K":
                     filename = doc.get("filename", "")
                     doc_path = filing_dir / filename
                     if doc_path.exists():
@@ -175,14 +251,31 @@ class FilingParser:
                                 all_text.append(text)
                         except Exception as e:
                             logger.warning(f"Failed to read {doc_path}: {e}")
+                # Commented out: exhibit extraction
+                # if doc_type in ("EX-99.1", "EX-99.2", "EX-99.3"):
+                #     filename = doc.get("filename", "")
+                #     doc_path = filing_dir / filename
+                #     if doc_path.exists():
+                #         try:
+                #             content = doc_path.read_text(encoding="utf-8", errors="ignore")
+                #             text = self._extract_text_content(content)
+                #             if text:
+                #                 all_text.append(text)
+                #         except Exception as e:
+                #             logger.warning(f"Failed to read {doc_path}: {e}")
         else:
-            # Fall back to reading all htm files
+            # Fall back to reading main 8-K file only (not exhibits)
             for doc_file in filing_dir.glob("*.htm"):
+                name_lower = doc_file.name.lower()
+                # Skip exhibits and other non-8K files
+                if name_lower.startswith(("ex", "r1", "financial", "metalinks")):
+                    continue
                 try:
                     content = doc_file.read_text(encoding="utf-8", errors="ignore")
                     text = self._extract_text_content(content)
                     if text:
                         all_text.append(text)
+                        break  # Only take the first main document
                 except Exception:
                     pass
 
@@ -265,14 +358,16 @@ class FilingParser:
 
         return text
 
-    def _build_document_url(self, cik: str, accession_number: str) -> str:
+    def _build_document_url(self, cik: str, accession_number: str, filename: str) -> str:
         """Build SEC EDGAR document URL."""
         if not accession_number:
             return ""
 
-        # Remove dashes from accession number for URL
+        # CIK without leading zeros for URL
+        cik_stripped = cik.lstrip("0") or "0"
+        # Remove dashes from accession number for URL path
         acc_no_dashes = accession_number.replace("-", "")
-        return f"{self.SEC_BASE_URL}/{cik}/{acc_no_dashes}/{accession_number}-index.htm"
+        return f"{self.SEC_BASE_URL}/{cik_stripped}/{acc_no_dashes}/{filename}"
 
     def parse_directory(self, directory: Path) -> list[ParsedFiling]:
         """

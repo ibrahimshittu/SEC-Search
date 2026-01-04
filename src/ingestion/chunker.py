@@ -1,11 +1,10 @@
 """Semantic chunking for SEC filings."""
 
 import logging
-import uuid
 from dataclasses import dataclass, field
 
+from langchain_experimental.text_splitter import SemanticChunker as LangChainSemanticChunker
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from src.config import get_settings
 from src.ingestion.parser import ParsedFiling
@@ -53,37 +52,32 @@ class SemanticChunker:
     Semantic chunker for SEC filings.
 
     Uses embedding-based similarity to find natural breakpoints
-    in the document text.
+    in the document text. Splits at points where semantic meaning
+    changes significantly.
     """
 
     def __init__(
         self,
-        chunk_size: int | None = None,
-        chunk_overlap: int | None = None,
+        breakpoint_threshold_type: str = "percentile",
+        breakpoint_threshold_amount: float = 95.0,
     ):
         """
         Initialize the semantic chunker.
 
         Args:
-            chunk_size: Target chunk size in characters
-            chunk_overlap: Overlap between chunks in characters
+            breakpoint_threshold_type: How to determine breakpoints.
+                - "percentile": Break at top N percentile of distances
+                - "standard_deviation": Break at distances > N std devs from mean
+                - "interquartile": Break using IQR method
+            breakpoint_threshold_amount: Threshold value for breakpoints.
+                For percentile, use 90-95 for good results.
         """
-        settings = get_settings()
+        self.breakpoint_threshold_type = breakpoint_threshold_type
+        self.breakpoint_threshold_amount = breakpoint_threshold_amount
 
-        # Convert token targets to approximate characters (avg 4 chars/token)
-        self.chunk_size = chunk_size or (settings.chunk_size * 4)
-        self.chunk_overlap = chunk_overlap or (settings.chunk_size // 8 * 4)
-
-        # Initialize embeddings for semantic chunking
+        # Initialize embeddings and chunker lazily
         self._embeddings = None
-
-        # Use recursive splitter as fallback/base
-        self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=self.chunk_size,
-            chunk_overlap=self.chunk_overlap,
-            length_function=len,
-            separators=["\n\n", "\n", ". ", " ", ""],
-        )
+        self._chunker = None
 
     @property
     def embeddings(self) -> HuggingFaceEmbeddings:
@@ -95,9 +89,23 @@ class SemanticChunker:
             )
         return self._embeddings
 
+    @property
+    def chunker(self) -> LangChainSemanticChunker:
+        """Lazy load semantic chunker."""
+        if self._chunker is None:
+            self._chunker = LangChainSemanticChunker(
+                embeddings=self.embeddings,
+                breakpoint_threshold_type=self.breakpoint_threshold_type,
+                breakpoint_threshold_amount=self.breakpoint_threshold_amount,
+            )
+        return self._chunker
+
     def chunk_filing(self, filing: ParsedFiling) -> list[DocumentChunk]:
         """
         Chunk a parsed filing into semantic chunks.
+
+        Uses embedding-based similarity to split at natural semantic
+        boundaries in the text.
 
         Args:
             filing: Parsed SEC filing
@@ -111,8 +119,17 @@ class SemanticChunker:
             )
             return []
 
-        # Split text into chunks
-        text_chunks = self.text_splitter.split_text(filing.text_content)
+        try:
+            # Use semantic chunker to split based on embedding similarity
+            documents = self.chunker.create_documents([filing.text_content])
+            text_chunks = [doc.page_content for doc in documents]
+        except Exception as e:
+            logger.warning(
+                f"Semantic chunking failed for {filing.accession_number}: {e}. "
+                "Text may be too short for semantic splitting."
+            )
+            # Fall back to treating entire text as one chunk
+            text_chunks = [filing.text_content]
 
         if not text_chunks:
             return []
@@ -141,7 +158,7 @@ class SemanticChunker:
             chunks.append(chunk)
 
         logger.info(
-            f"Created {len(chunks)} chunks for filing {filing.accession_number}"
+            f"Created {len(chunks)} semantic chunks for filing {filing.accession_number}"
         )
         return chunks
 
